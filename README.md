@@ -42,3 +42,16 @@ folder and set your own 2.4 GHz SSID/password.
   finished lap time for 10 seconds before switching to the next lap's
   running count (timing continues underneath).
 - The dial is drawn by code (measured tick calibration), not generated art.
+
+## Operations (shared Tab5 device)
+
+- Firmware writes to the physical Tab5 go through the strata gateway as
+  jobs (category: platformio). Do not flash the device directly.
+- Only versions committed to this repository may be flashed. The FQBN and
+  partition scheme must not be changed (OTA breaks otherwise).
+- Cloud-backend jobs from both users run in parallel; the gateway priority
+  rule applies only to contention for the local inference server.
+- Jobs that involve operating a PC desktop (GUI control) are always queued
+  and run one at a time.
+- After a flash, leave a result note in `docs/`; the device owner confirms
+  the panel visually.

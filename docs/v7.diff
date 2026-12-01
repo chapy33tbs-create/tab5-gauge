@@ -1,0 +1,231 @@
+--- tab5_gauge_demo_v6/tab5_gauge_demo_v6.ino	2026-11-30 18:23:31.681327251 +0900
++++ tab5_gauge_demo_v7/tab5_gauge_demo_v7.ino	2026-11-30 18:42:05.422588000 +0900
+@@ -38,6 +38,8 @@
+ #include <esp_system.h>
+ #include "plate_img_tab5.h"
+ #include "wifi_secrets.h"        // WIFI_SSID / WIFI_PASS (never printed)
++#include "font_cur_100_vlw.h"     // Noto Sans Bold 100 px, VLW 8bpp alpha, 0-9 : . -
++#include "font_last_38_vlw.h"    // Noto Sans Bold  38 px, VLW 8bpp alpha, 0-9 : . -
+ 
+ // ---- colour model ---------------------------------------------------------
+ // The Tab5 panel is a MIPI-DSI panel; M5GFX's Panel_DSI forces its write depth
+@@ -164,8 +166,18 @@
+ static int32_t  needle_x = 0, needle_y = 0, needle_w = 0, needle_h = 0;
+ 
+ // lap timer state
+-static const lgfx::IFont* f_cur = nullptr;   // big CURRENT LAP font
+-static const lgfx::IFont* f_sml = nullptr;   // LAST LAP font
++// The lap digits are the design's typeface: Noto Sans Bold, converted
++// from /usr/share/fonts/truetype/noto/NotoSans-Bold.ttf to VLW by
++// tools/mkvlw.py (FreeType raster -> 8 bpp alpha glyph maps). Only the
++// digits, colon, point and dash are embedded -- that is every glyph the
++// two readouts can produce. Labels stay in the base build's font.
++static lgfx::PointerWrapper vlw_cur;        // stream over the flash array
++static lgfx::PointerWrapper vlw_last;
++static lgfx::VLWfont        font_cur;       // Noto Sans Bold 100 px
++static lgfx::VLWfont        font_last;      // Noto Sans Bold  38 px
++static const lgfx::IFont* f_cur = nullptr;   // big CURRENT LAP font (VLW)
++static const lgfx::IFont* f_sml = nullptr;   // LAST LAP value font (VLW)
++static const lgfx::IFont* f_lab = &lgfx::fonts::DejaVu24;  // LAST label
+ static uint32_t lap_start_ms   = 0;
+ static uint32_t lap_dur_ms     = 30000;
+ static uint32_t last_lap_ms    = 0;
+@@ -181,6 +193,9 @@
+ static uint32_t lap_draws      = 0;
+ static uint32_t last_draws     = 0;
+ static int      lap_index      = 0;
++// verification mirror over GET / (the USB CDC console is not attached)
++static char     boot_font_status[200] = "font: not probed";
++static char     live_status[160]      = "boot";
+ 
+ // boot-time reference colour, read back from the panel (diagnostics only)
+ static uint16_t ref_plate_red = 0;
+@@ -460,19 +475,26 @@
+   if (last_force || strcmp(lastval, last_drawn + 5)) {
+     memcpy(lastW.getBuffer(), lastP.getBuffer(), (size_t)LAST_W * LAST_H * 2);
+ 
+-    lastW.setFont(f_sml);
+-    int32_t th = lastW.fontHeight();
+-    int32_t ty = (LAST_H - th) / 2;
+-    if (ty < 0) ty = 0;
++    // label: base build's font (unchanged look); value: Noto Sans Bold VLW
++    lastW.setFont(f_lab);
++    int32_t hl = lastW.fontHeight();
++    int32_t tyLab = (LAST_H - hl) / 2;
++    if (tyLab < 0) tyLab = 0;
+     int32_t wlab = lastW.textWidth("LAST ");
++    lastW.setFont(f_sml);
++    int32_t hv = lastW.fontHeight();
++    int32_t tyVal = (LAST_H - hv) / 2;
++    if (tyVal < 0) tyVal = 0;
+     int32_t wval = lastW.textWidth(lastval);
+     int32_t tx = LAST_W - wlab - wval - 3;
+     if (tx < 2) tx = 2;
+ 
++    lastW.setFont(f_lab);
+     lastW.setTextColor(C_TEXT_DIM);
+-    lastW.drawString("LAST ", tx, ty);
++    lastW.drawString("LAST ", tx, tyLab);
++    lastW.setFont(f_sml);
+     lastW.setTextColor(C_TEXT);
+-    lastW.drawString(lastval, tx + wlab, ty);
++    lastW.drawString(lastval, tx + wlab, tyVal);
+     lastW.pushSprite(LAST_X, LAST_Y);
+ 
+     snprintf(last_drawn, sizeof(last_drawn), "LAST %s", lastval);
+@@ -481,6 +503,63 @@
+   }
+ }
+ 
++
++// The VLW blitter alloca()s one glyph map (4.2 kB for a 100 px digit) on the
++// calling task's stack, so give the loop task room for it.
++size_t getArduinoLoopTaskStackSize(void) { return 24 * 1024; }
++
++// Device-side proof of what the VLW face renders: draw a sample on the
++// (already pristine) CURRENT rect, measure the ink it leaves, restore.
++static void probeLapFont() {
++  if (!f_cur) return;
++  memcpy(curW.getBuffer(), curP.getBuffer(), (size_t)CUR_W * CUR_H * 2);
++  curW.setFont(f_cur);
++  curW.setTextColor(C_TEXT);
++  const char *probe = "0:47.3";
++  int32_t tw = curW.textWidth(probe);
++  int32_t th = curW.fontHeight();
++  int32_t tx = (CUR_W - tw) / 2, ty = (CUR_H - th) / 2;
++  if (tx < 0) tx = 0;
++  if (ty < 0) ty = 0;
++  curW.drawString(probe, tx, ty);
++
++  int32_t x0 = 99999, y0 = 99999, x1 = -1, y1 = -1, ink = 0;
++  const uint16_t *b = (const uint16_t *)curW.getBuffer();
++  for (int32_t y = 0; y < CUR_H; ++y) {
++    for (int32_t x = 0; x < CUR_W; ++x) {
++      const uint16_t v = b[(size_t)y * CUR_W + x];
++      // the sprite is rgb565_2Byte, so the stored word is the byte swap of the
++      // RGB565 value; read it back that way (silver ~48, charcoal ink ~6)
++      const uint16_t n = (uint16_t)((v >> 8) | (v << 8));
++      const int l = (((n >> 11) & 0x1F) * 2 + ((n >> 5) & 0x3F) + (n & 0x1F) * 2) / 3;
++      if (l < 20) {                  // charcoal ink
++        if (x < x0) x0 = x;
++        if (y < y0) y0 = y;
++        if (x > x1) x1 = x;
++        if (y > y1) y1 = y;
++        ++ink;
++      }
++    }
++  }
++  Serial.printf("[tab5] font probe \"%s\": text=%dx%d at (%d,%d)  ink=%d px  "
++                "bbox x %d..%d  y %d..%d  -> %dx%d in %dx%d band\n",
++                probe, (int)tw, (int)th, (int)tx, (int)ty, (int)ink,
++                (int)x0, (int)x1, (int)y0, (int)y1, (int)(x1 - x0 + 1),
++                (int)(y1 - y0 + 1), CUR_W, CUR_H);
++  snprintf(boot_font_status, sizeof(boot_font_status),
++           "font: VLW cur ok=1 %uB glyphs=%u line=%upx w(0:00.0)=%dpx ; "
++           "last %uB glyphs=%u line=%upx ; adv(0)=%u adv(:)=%u adv(.)=%u ; "
++           "probe \"%s\" ink=%dpx bbox %dx%d in %dx%d",
++           (unsigned)sizeof(font_cur_100_vlw), (unsigned)font_cur.gCount,
++           (unsigned)font_cur.yAdvance, (int)curW.textWidth("0:00.0"),
++           (unsigned)sizeof(font_last_38_vlw), (unsigned)font_last.gCount,
++           (unsigned)font_last.yAdvance, (unsigned)font_cur.gxAdvance[2],
++           (unsigned)font_cur.gxAdvance[12], (unsigned)font_cur.gxAdvance[1],
++           probe, (int)ink,
++           (int)(x1 - x0 + 1), (int)(y1 - y0 + 1), CUR_W, CUR_H);
++  memcpy(curW.getBuffer(), curP.getBuffer(), (size_t)CUR_W * CUR_H * 2);
++}
++
+ // ---- diagnostics ----------------------------------------------------------
+ static void printRaw(const char *tag, uint16_t v) {
+   // interpretation A: the uint16 is already a plain RGB565 word
+@@ -739,8 +818,13 @@
+ 
+ static void httpSetup() {
+   httpServer.on("/", HTTP_GET, []() {
+-    httpServer.send(200, "text/plain",
+-                    String("[tab5] gauge v6 ip=") + WiFi.localIP().toString() + "\n");
++    String r = String("[tab5] gauge v7 ip=") + WiFi.localIP().toString() + "\n";
++    r += String("up=") + String(millis() / 1000) + "s  slot=" +
++         esp_ota_get_running_partition()->label + "  reset_reason=" +
++         String((int)esp_reset_reason()) + "\n";
++    r += String(boot_font_status) + "\n";
++    r += String(live_status) + "\n";
++    httpServer.send(200, "text/plain", r);
+   });
+   httpServer.on("/update", HTTP_POST,
+     []() {                              // upload finished
+@@ -852,7 +936,7 @@
+ 
+   Serial.begin(115200);
+   Serial.println();
+-  Serial.println("[tab5] boot demo v6 (v5 + chronometric stepped needle)");
++  Serial.println("[tab5] boot demo v7 (v6 motion + Noto Sans Bold lap digits)");
+   const esp_partition_t *run_part = esp_ota_get_running_partition();
+   const esp_partition_t *nxt_part = esp_ota_get_next_update_partition(nullptr);
+   Serial.printf("[tab5] running partition=%s  next OTA slot=%s  reset_reason=%d\n",
+@@ -918,26 +1002,32 @@
+   lastP.drawPng(PLATE_PNG, PLATE_PNG_LEN, -LAST_X, -LAST_Y);
+   memcpy(lastW.getBuffer(), lastP.getBuffer(), (size_t)LAST_W * LAST_H * 2);
+ 
+-  // pick the biggest digit font that still fits the CURRENT band
+-  const lgfx::IFont* cands[] = { &fonts::DejaVu72, &fonts::DejaVu56,
+-                                 &fonts::DejaVu40, &fonts::Font8 };
+-  for (auto *f : cands) {
+-    curW.setFont(f);
+-    Serial.printf("[tab5] font h=%d w(\"0:00.0\")=%d\n",
+-                  (int)curW.fontHeight(), (int)curW.textWidth("0:00.0"));
+-    if (!f_cur && curW.fontHeight() <= CUR_H - 4 &&
+-        curW.textWidth("0:00.0") <= CUR_W - 8) {
+-      f_cur = f;
+-    }
+-  }
+-  if (!f_cur) f_cur = &fonts::DejaVu40;
+-  f_sml = &fonts::DejaVu24;
+-  curW.setFont(f_cur);
+-  int32_t hCur = curW.fontHeight();
++  // ---- embedded Noto Sans Bold (VLW) for the lap readouts ----------------
++  vlw_cur .set(font_cur_100_vlw,  sizeof(font_cur_100_vlw));
++  vlw_last.set(font_last_38_vlw, sizeof(font_last_38_vlw));
++  bool okVc = font_cur .loadFont(&vlw_cur);
++  bool okVl = font_last.loadFont(&vlw_last);
++  if (okVc) f_cur = &font_cur;
++  if (okVl) f_sml = &font_last;
++  if (!okVc) f_cur = &lgfx::fonts::DejaVu40;     // never reached in practice
++  if (!okVl) f_sml = f_lab;
++
++  curW .setFont(f_cur);
+   lastW.setFont(f_sml);
+-  int32_t hSml = lastW.fontHeight();
+-  Serial.printf("[tab5] lap fonts: current h=%d last h=%d w(\"LAST 0:00.0\")=%d / %d px\n",
+-                (int)hCur, (int)hSml, (int)lastW.textWidth("LAST 0:00.0"), LAST_W);
++  Serial.printf("[tab5] VLW cur  %s: %u B  glyphs=%u  ascent=%u descent=%u  line=%u  "
++                "w(\"0:00.0\")=%d px  (rect %dx%d)\n",
++                okVc ? "ok" : "FAIL", (unsigned)sizeof(font_cur_100_vlw),
++                (unsigned)font_cur.gCount, (unsigned)font_cur.maxAscent,
++                (unsigned)font_cur.maxDescent, (unsigned)font_cur.yAdvance,
++                (int)curW.textWidth("0:00.0"), CUR_W, CUR_H);
++  Serial.printf("[tab5] VLW last %s: %u B  glyphs=%u  ascent=%u descent=%u  line=%u  "
++                "w(\"0:00.0\")=%d px  (rect %dx%d)\n",
++                okVl ? "ok" : "FAIL", (unsigned)sizeof(font_last_38_vlw),
++                (unsigned)font_last.gCount, (unsigned)font_last.maxAscent,
++                (unsigned)font_last.maxDescent, (unsigned)font_last.yAdvance,
++                (int)lastW.textWidth("0:00.0"), LAST_W, LAST_H);
++
++  probeLapFont();       // what the face actually inks, measured on the sprite
+ 
+   readPlateRed();       // reference colour, straight from the panel
+   benchPush();          // timing baseline, then the plate is redrawn
+@@ -1078,6 +1168,14 @@
+     // fps here is the tick-paced update rate, measured: ticks handled per second
+     float fps = (float)tick_count * 1000.0f / (float)elapsed;
+     Serial.printf("[tab5] fps=%d rpm=%d\n", (int)(fps + 0.5f), (int)last_rpm);
++    snprintf(live_status, sizeof(live_status),
++             "fps=%d rpm=%d tick_hz=%d redraws/s=%d lap=\"%s\" last=\"%s\" "
++             "lapdraws=%lu lastdraws=%lu t=%lus",
++             (int)(fps + 0.5f), (int)last_rpm, (int)(fps + 0.5f),
++             (int)((float)frame_count * 1000.0f / (float)elapsed),
++             cur_drawn, last_drawn,
++             (unsigned long)lap_draws, (unsigned long)last_draws,
++             (unsigned long)(millis() / 1000));
+ 
+     // what the staircase actually did: last 20 governor ticks, in rpm per tick
+     const uint8_t N = sizeof(step_trace) / sizeof(step_trace[0]);

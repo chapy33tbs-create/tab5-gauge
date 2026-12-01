@@ -1,0 +1,370 @@
+--- tab5_gauge_demo_v5/tab5_gauge_demo_v5.ino	2026-11-30 18:17:20.661275386 +0900
++++ tab5_gauge_demo_v6/tab5_gauge_demo_v6.ino	2026-11-30 18:23:31.681327251 +0900
+@@ -1,13 +1,20 @@
+-// tab5_gauge_demo_v5 — v4 gauge demo + Wi-Fi join + ArduinoOTA (over-the-air
+-// updates). Rendering, motion and lap logic are byte-for-byte v4's.
+-//   1) joins the 2.4 GHz home network (Buffalo-G-97A0) without ever blocking the
+-//      gauge loop; if the join does not land in 30 s the demo keeps running and
+-//      retries in the background with exponential backoff,
+-//   2) runs ArduinoOTA (host name "tab5", UDP 3232) once Wi-Fi is up;
+-//      ArduinoOTA.handle() is called every loop iteration and is non-blocking,
+-//      so the needle fps is unaffected. On upload completion the device reboots
+-//      into the OTA slot -- that reboot is expected.
++// tab5_gauge_demo_v6 — v5 (Wi-Fi + OTA) with a chronometric needle drive.
+ //
++// Only the needle motion changed. The reference is a Smiths CHRONOMETRIC
++// tachometer: a clockwork governor advances the needle in small discrete jumps
++// at a fixed tick, chasing engine speed in bursts instead of gliding. So:
++//   * the virtual engine now produces throttle blips (idle -> peak -> idle), not
++//     one long sweep, and
++//   * the needle is driven on a 50 ms tick, moving at most 400 rpm per tick
++//     toward that target -- a visible staircase, a short chase when the target
++//     has already dropped, and a still needle at idle.
++// Everything else (rendering, colours, lap timer + 10 s hold, Wi-Fi, OTA,
++// serial fps/rpm line) is v5's and untouched.
++//
++// v5 history: joins the 2.4 GHz home network without ever blocking the gauge
++// loop; runs ArduinoOTA (host "tab5", UDP 3232) plus the HTTP /update endpoint
++// (the working OTA path) on a net task; reboots into the OTA slot on upload.
++
+ // Earlier history (kept for reference):
+ //   v4 true-colour sprites/lap canvases (rgb565_2Byte + rgb888_t constants),
+ //      strict m:ss.d lap text, 4-corner + hub needle rect with >=8 px margin.
+@@ -84,15 +91,21 @@
+ };
+ static constexpr int CAL_N = sizeof(CAL) / sizeof(CAL[0]);
+ 
+-// ---- motion schedule (ms) -------------------------------------------------
+-static constexpr uint32_t T_IDLE  = 2000;
+-static constexpr uint32_t T_SWEEP = 3500;
+-static constexpr uint32_t T_HOLD  = 800;
+-static constexpr uint32_t T_FALL  = 2000;
+-static constexpr uint32_t T_TOTAL = T_IDLE + T_SWEEP + T_HOLD + T_FALL;
++// ---- motion: chronometric needle drive + throttle-blip engine (v6) --------
++// The needle is NOT driven continuously. It is recomputed on a fixed 50 ms tick
++// and may move at most 400 rpm per tick toward the engine target; that clamp is
++// the staircase of a clockwork-governed Smiths chronometric tachometer.
++static constexpr uint32_t TICK_MS  = 50;      // governor tick (20 ticks/s)
++static constexpr float    STEP_RPM = 400.0f;  // max needle movement per tick
++// Sub-pixel repaint deadband: at idle the +-40 rpm hunting would otherwise
++// request a repaint every tick for a ~0.1 px tip movement. Below ~15 rpm
++// (0.34 deg of needle travel) nothing is redrawn, so idle looks still while the
++// displayed value still tracks the target under the same +-400 clamp.
++static constexpr float    DRAW_EPS = 15.0f;
+ 
+ static constexpr float RPM_IDLE = 900.0f;
+-static constexpr float RPM_MAX  = 12000.0f;
++static constexpr float RPM_MAX  = 12000.0f;   // dial full scale
++static constexpr float RPM_HUNT = 40.0f;      // idle hunting amplitude (+- rpm)
+ 
+ // ---- lap panel rects on the plate (screen coords) -------------------------
+ // CURRENT: the band of the satin-silver lap panel that carries the big digits.
+@@ -126,13 +139,23 @@
+ static M5Canvas lastP(&M5.Display);     // pristine LAST rect
+ static M5Canvas lastW(&M5.Display);     // working LAST rect
+ 
+-static uint32_t phase_start = 0;
+-static uint32_t frame_count = 0;
++static uint32_t phase_start = 0;          // engine clock origin (millis)
++static uint32_t frame_count = 0;          // needle frames pushed this window
++static uint32_t tick_count = 0;           // 50 ms ticks this window
+ static uint32_t fps_window_start = 0;
+ static uint32_t us_copy = 0, us_draw = 0, us_push = 0;
+ static uint32_t px_pushed = 0;
+ static uint32_t rect_sum = 0, rect_max = 0, rect_n = 0;
+-static float    last_rpm = RPM_IDLE;
++static float    last_rpm = RPM_IDLE;      // displayed (stepped) rpm
++
++// ---- chronometric needle state ----
++static float    disp_rpm  = RPM_IDLE;     // what the needle shows
++static float    drawn_rpm = -1.0e9f;      // what was last painted (forces frame 1)
++static uint32_t tick_last = 0;            // last governor tick (millis)
++static uint32_t tick_moved = 0;           // ticks in the window where rpm changed
++static float    tick_maxstep = 0.0f;      // largest |move| in the window
++static int16_t  step_trace[20];           // last 20 per-tick moves, for the log
++static uint8_t  step_tr_i = 0;
+ 
+ static bool     have_prev = false;
+ static float    prev_phi  = 0.0f;
+@@ -194,30 +217,101 @@
+   return t * t * (3.0f - 2.0f * t);
+ }
+ 
+-// Demo motion: idle jitter -> sweep -> hold -> fall, repeat.
+-static float motionRpm(uint32_t now) {
+-  uint32_t t = (now - phase_start) % T_TOTAL;
+-
+-  if (t < T_IDLE) {
+-    float s = sinf((float)t * 0.0051f) + 0.6f * sinf((float)t * 0.0017f + 1.3f);
+-    return RPM_IDLE + 30.0f * s;
+-  }
+-  t -= T_IDLE;
+-  if (t < T_SWEEP) {
+-    float k = smoothstep((float)t / (float)T_SWEEP);
+-    return RPM_IDLE + (RPM_MAX - RPM_IDLE) * k;
+-  }
+-  t -= T_SWEEP;
+-  if (t < T_HOLD) {
+-    return RPM_MAX;
++// ---- virtual engine: throttle-blip pattern --------------------------------
++// Replaces v5's idle -> sweep -> hold -> fall loop. States and durations are all
++// derived from millis(); each event picks its own random peak/durations.
++//   idle   1.5-3.0 s at ~900 rpm (+-40 rpm slow hunting)
++//   blip   rise 0.3 s to 4,500-9,500 rpm, hold 0.1-0.4 s, fall 0.6-0.9 s
++//   1 in 4 events is a long pull: rise ~0.5 s to 10,500-11,800 rpm, 1 s hold,
++//          1 s fall
++//   after a short blip there is a 1-in-5 chance of a quick double blip
++enum EngPhase : uint8_t { EP_IDLE, EP_RISE, EP_HOLD, EP_FALL };
++
++struct Engine {
++  EngPhase ph;
++  uint32_t t0;        // phase start (millis)
++  uint32_t dur;       // phase duration (ms)
++  uint32_t peak;      // blip peak (rpm)
++  uint32_t rise, fall, hold;
++  float    r0, r1;    // ramp endpoints
++  bool     longpull;
++};
++static Engine eng;
++
++static inline uint32_t rnd(uint32_t lo, uint32_t hi) {  // inclusive
++  return lo + (esp_random() % (hi - lo + 1u));
++}
++
++static void engineIdle(uint32_t t0, uint32_t dur) {
++  eng.ph = EP_IDLE; eng.t0 = t0; eng.dur = dur;
++  eng.r0 = eng.r1 = RPM_IDLE;
++}
++
++static void engineBlip(uint32_t t0, bool longpull) {
++  eng.longpull = longpull;
++  eng.peak = longpull ? rnd(10500, 11800) : rnd(4500, 9500);
++  eng.rise = longpull ? 500u : 300u;
++  eng.hold = longpull ? 1000u : rnd(100, 400);
++  eng.fall = longpull ? 1000u : rnd(600, 900);
++  eng.ph = EP_RISE;
++  eng.t0 = t0;
++  eng.dur = eng.rise;
++  eng.r0 = RPM_IDLE;
++  eng.r1 = (float)eng.peak;
++}
++
++// Target rpm of the virtual engine at time `now` (phase machine advanced here).
++static float engineRpm(uint32_t now) {
++  // walk through any phase boundaries that have passed (never a catch-up storm:
++  // durations are >= 100 ms and this runs every 50 ms tick)
++  uint8_t guard = 0;
++  while ((uint32_t)(now - eng.t0) >= eng.dur && guard++ < 4u) {
++    const uint32_t over = (uint32_t)(now - eng.t0) - eng.dur;   // ms past the edge
++    const uint32_t edge = now - over;
++    switch (eng.ph) {
++      case EP_IDLE:
++        engineBlip(edge, (esp_random() % 4u) == 0u);             // 1 in 4: long pull
++        break;
++      case EP_RISE:
++        eng.ph = EP_HOLD; eng.t0 = edge; eng.dur = eng.hold;
++        eng.r0 = eng.r1 = (float)eng.peak;
++        break;
++      case EP_HOLD:
++        eng.ph = EP_FALL; eng.t0 = edge; eng.dur = eng.fall;
++        eng.r0 = (float)eng.peak; eng.r1 = RPM_IDLE;
++        break;
++      case EP_FALL:
++        if (!eng.longpull && (esp_random() % 5u) == 0u)
++          engineIdle(edge, rnd(150, 250));                      // quick double blip
++        else
++          engineIdle(edge, rnd(1500, 3000));                    // normal idle gap
++        break;
++    }
+   }
+-  t -= T_HOLD;
+-  {
+-    float k = smoothstep((float)t / (float)T_FALL);
+-    return RPM_MAX + (RPM_IDLE - RPM_MAX) * k;
++
++  const uint32_t t = (uint32_t)(now - eng.t0);
++  switch (eng.ph) {
++    case EP_IDLE: {
++      // slow hunting: two detuned sines, weighted to stay inside +-40 rpm
++      const float s = 0.62f * sinf((float)t * 0.0021f) +
++                      0.38f * sinf((float)t * 0.00093f + 1.7f);
++      return RPM_IDLE + RPM_HUNT * s;
++    }
++    case EP_RISE: {
++      const float k = smoothstep((float)t / (float)eng.rise);
++      return eng.r0 + (eng.r1 - eng.r0) * k;
++    }
++    case EP_HOLD:
++      return (float)eng.peak;
++    case EP_FALL: {
++      const float k = smoothstep((float)t / (float)eng.fall);
++      return eng.r0 + (eng.r1 - eng.r0) * k;
++    }
+   }
++  return RPM_IDLE;
+ }
+ 
++
+ // Needle polygon (all four corners) + hub circle for one angle, expanded by
+ // NEEDLE_PAD, rounded outward, clipped to the dial canvas.
+ static void needleRect(float phi_deg, int32_t &x0, int32_t &y0, int32_t &x1, int32_t &y1) {
+@@ -646,7 +740,7 @@
+ static void httpSetup() {
+   httpServer.on("/", HTTP_GET, []() {
+     httpServer.send(200, "text/plain",
+-                    String("[tab5] gauge v5 ip=") + WiFi.localIP().toString() + "\n");
++                    String("[tab5] gauge v6 ip=") + WiFi.localIP().toString() + "\n");
+   });
+   httpServer.on("/update", HTTP_POST,
+     []() {                              // upload finished
+@@ -758,7 +852,7 @@
+ 
+   Serial.begin(115200);
+   Serial.println();
+-  Serial.println("[tab5] boot demo v5 (v4 rendering + wifi + ArduinoOTA)");
++  Serial.println("[tab5] boot demo v6 (v5 + chronometric stepped needle)");
+   const esp_partition_t *run_part = esp_ota_get_running_partition();
+   const esp_partition_t *nxt_part = esp_ota_get_next_update_partition(nullptr);
+   Serial.printf("[tab5] running partition=%s  next OTA slot=%s  reset_reason=%d\n",
+@@ -851,22 +945,28 @@
+   phase_start = millis();
+   fps_window_start = millis();
+   frame_count = 0;
++  tick_count = 0;
+   lap_start_ms = millis();
+   lap_dur_ms = lapJitter();
+   last_tick_ms = millis();
+ 
++  // ---- chronometric drive: engine starts idling, needle at idle ----
++  engineIdle(phase_start, rnd(1500, 3000));
++  disp_rpm  = RPM_IDLE;
++  drawn_rpm = -1.0e9f;          // forces the first tick to paint the needle
++  tick_last = phase_start;
++  Serial.printf("[tab5] chronometric drive: tick=%ums max_step=%drpm idle_hunt=+-%drpm\n",
++                (unsigned)TICK_MS, (int)STEP_RPM, (int)RPM_HUNT);
++
+   Serial.println("[tab5] sprite loop start");
+ }
+ 
+-void loop() {
+-  uint32_t now = millis();
+-
+-  // ---- network service: status only; the OTA servicers run on the net task ---
+-  wifiService(now);
+-
+-  // ---- needle: dirty-rect update ----
+-  last_rpm = motionRpm(now);
+-  float phi = rpmToPhi(last_rpm);
++// One needle frame: restore the union of the previous and the current needle
++// rect from the pristine dial canvas, draw the needle there, push only that
++// rect. (v4's body, now called from the 50 ms governor tick instead of every
++// loop pass.)
++static void drawNeedleFrame(float rpm) {
++  const float phi = rpmToPhi(rpm);
+ 
+   int32_t x0, y0, x1, y1, px0, py0, px1, py1;
+   needleRect(phi, x0, y0, x1, y1);
+@@ -903,6 +1003,7 @@
+   uint32_t t3 = micros();
+ 
+   static bool col_checked = false, slack_done = false;
++  uint32_t now = millis();
+   if (!col_checked) { col_checked = true; checkNeedleColour(phi, x0, y0, w); }
+   if (!slack_done && now > 4500) { slack_done = true; needleSlackCheck(x0, y0, w, h); }
+ 
+@@ -918,8 +1019,45 @@
+   if ((uint32_t)w * h > rect_max) rect_max = (uint32_t)w * h;
+   ++rect_n;
+   ++frame_count;
++}
++
++void loop() {
++  uint32_t now = millis();
++
++  // ---- network service: status only; the OTA servicers run on the net task ---
++  wifiService(now);
+ 
+-  // ---- lap timer: 10 Hz, independent of the needle rate ----
++  // ---- chronometric governor: ONE needle update per 50 ms tick --------------
++  // The needle chases the engine target in discrete jumps of at most STEP_RPM.
++  // Nothing is drawn unless the displayed rpm actually moved, so frame pacing is
++  // even by construction (no free-running judder).
++  if ((uint32_t)(now - tick_last) >= TICK_MS) {
++    tick_last += TICK_MS;
++    if ((uint32_t)(now - tick_last) >= TICK_MS) tick_last = now;  // no catch-up storm
++    ++tick_count;
++
++    const float target = engineRpm(now);
++    const float prev   = disp_rpm;
++    float d = target - disp_rpm;                   // clamp(target - displayed, -400, +400)
++    if (d >  STEP_RPM) d =  STEP_RPM;
++    if (d < -STEP_RPM) d = -STEP_RPM;
++    disp_rpm = prev + d;
++
++    const float mv = fabsf(disp_rpm - prev);
++    last_rpm = disp_rpm;
++    step_trace[step_tr_i] = (int16_t)lroundf(disp_rpm - prev);
++    step_tr_i = (uint8_t)((step_tr_i + 1) % (sizeof(step_trace) / sizeof(step_trace[0])));
++    if (mv > tick_maxstep) tick_maxstep = mv;
++    if (mv > 0.5f) ++tick_moved;
++
++    // repaint only when the needle really moved by more than the deadband
++    if (fabsf(disp_rpm - drawn_rpm) >= DRAW_EPS) {
++      drawNeedleFrame(disp_rpm);
++      drawn_rpm = disp_rpm;
++    }
++  }
++
++  // ---- lap timer: 10 Hz, independent of the needle tick ----
+   if ((uint32_t)(now - last_tick_ms) >= 100u) {
+     last_tick_ms += 100u;
+     if ((uint32_t)(now - last_tick_ms) >= 100u) last_tick_ms = now;  // no catch-up storm
+@@ -934,11 +1072,27 @@
+     asciiLap();
+   }
+ 
+-  // ---- once per second: fps + rpm, plus cost split ----
++  // ---- once per second: fps + rpm, plus tick/step trace and cost split ------
+   uint32_t elapsed = now - fps_window_start;
+   if (elapsed >= 1000) {
+-    float fps = (float)frame_count * 1000.0f / (float)elapsed;
++    // fps here is the tick-paced update rate, measured: ticks handled per second
++    float fps = (float)tick_count * 1000.0f / (float)elapsed;
+     Serial.printf("[tab5] fps=%d rpm=%d\n", (int)(fps + 0.5f), (int)last_rpm);
++
++    // what the staircase actually did: last 20 governor ticks, in rpm per tick
++    const uint8_t N = sizeof(step_trace) / sizeof(step_trace[0]);
++    char buf[16 * 20];
++    size_t o = 0;
++    for (uint8_t k = 0; k < N; ++k) {
++      const int16_t v = step_trace[(step_tr_i + k) % N];   // oldest -> newest
++      o += (size_t)snprintf(buf + o, sizeof(buf) - o, "%+d ", (int)v);
++    }
++    buf[o] = 0;
++    float rps = (float)frame_count * 1000.0f / (float)elapsed;
++    Serial.printf("[tab5] tick=%ums tick_hz=%d redraws/s=%d moved=%lu max_step=%d | steps: %s\n",
++                  (unsigned)TICK_MS, (int)(fps + 0.5f), (int)(rps + 0.5f),
++                  (unsigned long)tick_moved, (int)(tick_maxstep + 0.5f), buf);
++
+     uint32_t n = frame_count ? frame_count : 1;
+     Serial.printf("[tab5] cost us/frame rect=%lu draw=%lu push=%lu  rect px avg=%lu max=%lu  "
+                   "kbytes/s=%lu  lapdraws=%lu lastdraws=%lu\n",
+@@ -947,7 +1101,11 @@
+                   (unsigned long)(rect_sum / n), (unsigned long)rect_max,
+                   (unsigned long)((uint64_t)px_pushed * 2 * 1000 / elapsed / 1024),
+                   (unsigned long)lap_draws, (unsigned long)last_draws);
++
+     frame_count = 0;
++    tick_count = 0;
++    tick_moved = 0;
++    tick_maxstep = 0.0f;
+     us_copy = us_draw = us_push = 0;
+     px_pushed = rect_sum = 0;
+     rect_max = 0;
+@@ -957,4 +1115,6 @@
+       Serial.printf("[tab5] slot=%s reset_reason=%d\n", g_slot, g_reset_reason);
+     }
+   }
++
++  delay(1);   // let the idle task run between ticks; ticks are 50 ms apart
+ }

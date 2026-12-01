@@ -1,0 +1,4 @@
+**/build/
+__pycache__/
+wifi_secrets.h
+*.log
